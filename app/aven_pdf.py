@@ -231,7 +231,7 @@ def api_rotate(d):
     deg = int(d.get("degrees", 90))
     for i in idx:
         doc[i].set_rotation((doc[i].rotation + deg) % 360)
-    return {"_raw_out": doc.tobytes(), "pages": doc.page_count}
+    return {"_raw_out": doc.tobytes(garbage=4, deflate=True), "pages": doc.page_count}
 
 def api_delete_pages(d):
     doc = _open_tol(d)
@@ -239,7 +239,7 @@ def api_delete_pages(d):
     if not drop: raise ValueError("Indica qué páginas borrar")
     if len(drop) >= doc.page_count: raise ValueError("No puedes borrar todas las páginas")
     doc.select([i for i in range(doc.page_count) if i not in drop])
-    return {"_raw_out": doc.tobytes(), "pages": doc.page_count}
+    return {"_raw_out": doc.tobytes(garbage=4, deflate=True), "pages": doc.page_count}
 
 def api_watermark(d):
     doc = pymupdf.open(stream=P(d), filetype="pdf")
@@ -260,6 +260,13 @@ def api_add_text(d):
     doc = pymupdf.open(stream=P(d), filetype="pdf")
     text = d.get("text") or ""
     size = float(d.get("size", 14))
+    _col = d.get("color")
+    if isinstance(_col, (list, tuple)) and len(_col) == 3:
+        _col = tuple(max(0, min(255, int(v))) / 255.0 for v in _col)
+    else:
+        _col = (0.05, 0.1, 0.25)
+    _fn = ("hebi" if d.get("bold") and d.get("italic") else
+           "hebo" if d.get("bold") else "heit" if d.get("italic") else "helv")
     targets = list(range(doc.page_count)) if d.get("all") else [int(d.get("page", 0))]
     for pno in targets:
         page = doc[pno]
@@ -275,7 +282,7 @@ def api_add_text(d):
             else:
                 x = 4
         page.insert_text((x, y), text, fontsize=size,
-                         fontname="helv", color=(0.05, 0.1, 0.25))
+                         fontname=_fn, color=_col)
     return {"pdf": b64e(doc.tobytes(garbage=3, deflate=True)), "pages": doc.page_count}
 
 def api_watermark_image(d):
@@ -364,6 +371,12 @@ def api_compress(d):
     _tot = max(1, len(need)); _van = 0
     for xref, needpx in need.items():
         try:
+            try:
+                if doc.extract_image(xref).get("bpc") == 1:
+                    continue  # 1 bit (B/N puro): ya es óptima; pasarla a
+                    # JPEG de 8 bits la ENGORDA (verificado: 6 KB -> 80 KB)
+            except Exception:
+                pass
             pix = pymupdf.Pixmap(doc, xref)
             if pix.width <= needpx * 1.05: continue      # ya es chica: no tocar
             if pix.alpha: pix = pymupdf.Pixmap(pix, 0)
@@ -386,7 +399,15 @@ def api_compress(d):
         _van += 1
         if d.get("_prog"): d["_prog"](_van * 100 // _tot)
     out = doc.tobytes(garbage=4, deflate=True)
+    if len(out) >= len(data):
+        # Regla dura (1.31): jamás entregar un archivo igual o más pesado
+        # que el original diciendo que se «comprimió».
+        return {"pdf": b64e(data), "pages": doc.page_count,
+                "images_done": hechas, "reduced": False,
+                "before_kb": round(len(data) / 1024, 1),
+                "after_kb": round(len(data) / 1024, 1)}
     return {"pdf": b64e(out), "pages": doc.page_count, "images_done": hechas,
+            "reduced": True,
             "before_kb": round(len(data) / 1024, 1), "after_kb": round(len(out) / 1024, 1)}
 
 def api_to_images(d):
@@ -764,7 +785,7 @@ def api_place_image(d):
     rect = pymupdf.Rect(cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2)
     buf = io.BytesIO(); im.save(buf, format="PNG")
     page.insert_image(rect, stream=buf.getvalue())
-    return {"_raw_out": doc.tobytes(), "pages": doc.page_count}
+    return {"_raw_out": doc.tobytes(garbage=4, deflate=True), "pages": doc.page_count}
 
 
 def api_draw_strokes(d):
@@ -791,7 +812,7 @@ def api_draw_strokes(d):
             sh.finish(color=col, width=w, stroke_opacity=op,
                       lineCap=1, lineJoin=1, closePath=False)
     sh.commit()
-    return {"_raw_out": doc.tobytes(), "pages": doc.page_count}
+    return {"_raw_out": doc.tobytes(garbage=4, deflate=True), "pages": doc.page_count}
 
 def api_make_cert(d):
     """Genera un certificado personal autofirmado (.pfx) para firmar PDFs."""
@@ -885,74 +906,313 @@ def api_extract_images(d):
     z.close()
     return {"zip": b64e(buf.getvalue()), "count": n, "pages": len(idx)}
 
-def api_to_scanned(d):
-    """Convierte el PDF en otro que PARECE salido de un escáner o una
-    fotocopiadora real: la hoja entra levemente girada sobre el cristal,
-    con su borde y su sombra, luz desigual con viñeta, textura y desgaste
-    del papel, motas de polvo y el grano del sensor. El texto NO se
-    desenfoca: se sigue leyendo perfecto."""
+
+_PPTX_THEME = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Aven">
+<a:themeElements><a:clrScheme name="Aven">
+<a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+<a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+<a:dk2><a:srgbClr val="44546A"/></a:dk2><a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+<a:accent1><a:srgbClr val="4472C4"/></a:accent1><a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+<a:accent3><a:srgbClr val="A5A5A5"/></a:accent3><a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+<a:accent5><a:srgbClr val="5B9BD5"/></a:accent5><a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+<a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+</a:clrScheme>
+<a:fontScheme name="Aven"><a:majorFont><a:latin typeface="Calibri Light"/></a:majorFont>
+<a:minorFont><a:latin typeface="Calibri"/></a:minorFont></a:fontScheme>
+<a:fmtScheme name="Aven"><a:fillStyleLst>
+<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+<a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>
+<a:lnStyleLst><a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+<a:ln w="12700"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+<a:ln w="19050"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>
+<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle>
+<a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>
+<a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+<a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>
+</a:fmtScheme></a:themeElements></a:theme>"""
+
+_PPTX_MASTER = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+<p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>
+<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>
+</p:spTree></p:cSld>
+<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+<p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>
+<p:txStyles><p:titleStyle/><p:bodyStyle/><p:otherStyle/></p:txStyles></p:sldMaster>"""
+
+_PPTX_LAYOUT = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="blank" preserve="1">
+<p:cSld name="En blanco"><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>
+</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>"""
+
+
+def api_to_pptx(d):
+    """PDF -> PowerPoint (.pptx): una diapositiva por página, con la
+    página como imagen a buena resolución (se ve idéntica al PDF).
+    El .pptx se arma con la biblioteca estándar (zip + XML), sin
+    dependencias nuevas en el paquete de Windows."""
+    import zipfile
+    doc = _open_tol(d)
+    if doc.page_count == 0:
+        raise ValueError("El documento no tiene páginas")
+    r0 = doc[0].rect
+    cx, cy = int(r0.width * 12700), int(r0.height * 12700)
+    slides_xml, media = [], []
+    for i, page in enumerate(doc):
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(2.0, 2.0))
+        media.append(pix.tobytes("jpeg", jpg_quality=82))
+        slides_xml.append(
+            """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+<p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>
+<p:pic><p:nvPicPr><p:cNvPr id="2" name="Pagina %d"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>
+<p:blipFill><a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>
+<p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="%d" cy="%d"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>
+</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>""" % (i + 1, cx, cy))
+        if d.get("_prog"): d["_prog"]((i + 1) * 100 // max(1, doc.page_count))
+    n = len(slides_xml)
+    ct = ["""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Default Extension="jpeg" ContentType="image/jpeg"/>
+<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+<Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+<Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
+<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>"""]
+    for i in range(n):
+        ct.append('<Override PartName="/ppt/slides/slide%d.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>' % (i + 1))
+    ct.append("</Types>")
+    pres_rels = ["""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>"""]
+    for i in range(n):
+        pres_rels.append('<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide%d.xml"/>' % (i + 2, i + 1))
+    pres_rels.append("</Relationships>")
+    sld_ids = "".join('<p:sldId id="%d" r:id="rId%d"/>' % (256 + i, i + 2) for i in range(n))
+    pres = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>
+<p:sldIdLst>%s</p:sldIdLst><p:sldSz cx="%d" cy="%d"/><p:notesSz cx="6858000" cy="9144000"/>
+</p:presentation>""" % (sld_ids, cx, cy)
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", "".join(ct))
+        z.writestr("_rels/.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
+<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>
+</Relationships>""")
+        z.writestr("docProps/core.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Convertido con Aven PDF</dc:title><dc:creator>Aven PDF</dc:creator></cp:coreProperties>""")
+        z.writestr("docProps/app.xml", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>Aven PDF</Application><Slides>%d</Slides></Properties>""" % n)
+        z.writestr("ppt/presentation.xml", pres)
+        z.writestr("ppt/_rels/presentation.xml.rels", "".join(pres_rels))
+        z.writestr("ppt/slideMasters/slideMaster1.xml", _PPTX_MASTER)
+        z.writestr("ppt/slideMasters/_rels/slideMaster1.xml.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+</Relationships>""")
+        z.writestr("ppt/slideLayouts/slideLayout1.xml", _PPTX_LAYOUT)
+        z.writestr("ppt/slideLayouts/_rels/slideLayout1.xml.rels", """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>""")
+        z.writestr("ppt/theme/theme1.xml", _PPTX_THEME)
+        for i in range(n):
+            z.writestr("ppt/slides/slide%d.xml" % (i + 1), slides_xml[i])
+            z.writestr("ppt/slides/_rels/slide%d.xml.rels" % (i + 1), """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image%d.jpeg"/>
+</Relationships>""" % (i + 1))
+            z.writestr("ppt/media/image%d.jpeg" % (i + 1), media[i])
+    return {"file": b64e(zbuf.getvalue()), "name": "convertido.pptx", "slides": n}
+
+
+def api_office_to_pdf(d):
+    """Archivo de Office (Word/Excel/PowerPoint) -> PDF, usando el
+    LibreOffice u Office instalado en la PC. Sin ninguno, el error lo
+    dice claro: Aven PDF no trae un motor de Office propio."""
+    import os as _os, shutil, subprocess, tempfile
+    name = (d.get("name") or "archivo.docx").replace("/", "_").replace("\\", "_")
+    ext = _os.path.splitext(name)[1].lower()
+    if ext not in (".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt",
+                   ".odt", ".ods", ".odp", ".rtf"):
+        raise ValueError("Ese archivo no es de Word, Excel ni PowerPoint: " + (ext or "sin extensión"))
+    data = b64d(d.get("file") or "")
+    if not data:
+        raise ValueError("No llegó el archivo a convertir")
+    exe = shutil.which("soffice") or shutil.which("libreoffice")
+    if not exe:
+        for cand in (r"C:\Program Files\LibreOffice\program\soffice.exe",
+                     r"C:\Program Files (x86)\LibreOffice\program\soffice.exe"):
+            if _os.path.exists(cand):
+                exe = cand
+                break
+    if not exe:
+        raise ValueError("Esta PC no tiene LibreOffice ni Microsoft Office disponible para convertir el archivo. Instala LibreOffice (es gratis) y vuelve a intentarlo.")
+    with tempfile.TemporaryDirectory(prefix="aven_office_") as td:
+        src = _os.path.join(td, "entrada" + ext)
+        with open(src, "wb") as f:
+            f.write(data)
+        perfil = "file:///" + _os.path.join(td, "perfil").replace("\\", "/")
+        try:
+            r = subprocess.run([exe, "-env:UserInstallation=" + perfil,
+                                "--headless", "--norestore", "--convert-to", "pdf",
+                                "--outdir", td, src],
+                               capture_output=True, timeout=240)
+        except subprocess.TimeoutExpired:
+            raise ValueError("La conversión tardó demasiado y se detuvo. Prueba con un archivo más liviano.")
+        dst = _os.path.join(td, "entrada.pdf")
+        if not _os.path.exists(dst):
+            raise ValueError("El convertidor no pudo con este archivo. Ábrelo en su programa de Office y guárdalo como PDF desde ahí.")
+        with open(dst, "rb") as f:
+            pdf = f.read()
+    doc = pymupdf.open(stream=pdf, filetype="pdf")
+    return {"_raw_out": pdf, "pages": doc.page_count}
+
+
+_SCAN_DEFAULTS = {"color": "color", "border": True, "rotate": 0.0,
+                  "variance": 0.6, "brightness": 100, "contrast": 100,
+                  "blur": 30, "noise": 41, "yellow": 50, "ppi": 170}
+
+
+def _scan_params(d):
+    prm = dict(_SCAN_DEFAULTS)
+    sc = d.get("scan") or {}
+    for k in prm:
+        if k in sc and sc[k] is not None:
+            prm[k] = sc[k]
+    if d.get("mode") in ("color", "bw"):
+        prm["color"] = d["mode"]
+    prm["border"] = bool(prm["border"])
+    for k in ("brightness", "contrast", "blur", "noise", "yellow"):
+        prm[k] = max(0, min(100, float(prm[k])))
+    prm["ppi"] = max(72, min(300, float(prm["ppi"])))
+    prm["rotate"] = max(-3.0, min(3.0, float(prm["rotate"])))
+    prm["variance"] = max(0.0, min(2.0, float(prm["variance"])))
+    return prm
+
+
+def _scan_page(doc, pno, prm, rnd):
+    """Una página con el aspecto de escáner real, según los parámetros.
+    Los valores por defecto reproducen la receta original aprobada por
+    Luis (luz desigual, viñeta, tinte cálido, motas, polvo, grano,
+    cama con sombra y borde)."""
     import random
     import numpy as np
     from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
+    page = doc[pno]
+    zoom = prm["ppi"] / 72.0
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom))
+    img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    w, h = img.size
+    rng = np.random.default_rng(rnd.randrange(1 << 30))
+    a = np.asarray(img).astype(np.float32)
+    gx = np.linspace(rnd.uniform(0.96, 0.99), 1.0, w, dtype=np.float32)[None, :, None]
+    gy = np.linspace(1.0, rnd.uniform(0.97, 0.995), h, dtype=np.float32)[:, None, None]
+    yy, xx = np.mgrid[0:h, 0:w]
+    vig = 1 - 0.028 * (((xx - w / 2) / (w / 2)) ** 2 + ((yy - h / 2) / (h / 2)) ** 2)
+    a = a * gx * gy * vig[..., None].astype(np.float32)
+    k = prm["yellow"] / 50.0
+    tint = np.array([1 + 0.0125 * k, 1.0, 1 - 0.019 * k], dtype=np.float32)
+    a = np.clip(a * tint, 0, 255)
+    mot = rng.normal(0, 1, (h // 46 + 2, w // 46 + 2)).astype(np.float32)
+    mot = (mot - mot.min()) / (np.ptp(mot) + 1e-6)
+    mot = np.asarray(Image.fromarray((mot * 255).astype(np.uint8)).resize((w, h), Image.BICUBIC), dtype=np.float32) / 255.0
+    a = np.clip(a * (0.965 + 0.07 * mot[..., None]), 0, 255)
+    sigma = prm["noise"] * 7.6 / 100.0
+    if sigma > 0:
+        a = np.clip(a + rng.normal(0, sigma, a.shape[:2])[..., None].astype(np.float32), 0, 255)
+    img = Image.fromarray(a.astype(np.uint8))
+    dr = ImageDraw.Draw(img, "RGBA")
+    for _ in range(rnd.randrange(6, 26)):
+        x0, y0 = rnd.uniform(0, w), rnd.uniform(0, h)
+        r0 = rnd.uniform(0.6, 2.2)
+        dr.ellipse((x0 - r0, y0 - r0, x0 + r0, y0 + r0), fill=(60, 55, 45, rnd.randrange(28, 70)))
+    blur_r = prm["blur"] * 1.17 / 100.0
+    if blur_r > 0.02:
+        img = img.filter(ImageFilter.GaussianBlur(blur_r))
+    img = img.filter(ImageFilter.UnsharpMask(radius=2, percent=68, threshold=2))
+    bw = prm["color"] == "bw"
+    if bw:
+        img = img.convert("L")
+        img = ImageEnhance.Contrast(img).enhance(1.22 * prm["contrast"] / 100.0)
+        img = ImageEnhance.Brightness(img).enhance(1.03 * prm["brightness"] / 100.0)
+        img = img.convert("RGB")
+    else:
+        img = ImageEnhance.Color(img).enhance(0.86)
+        img = ImageEnhance.Contrast(img).enhance(1.06 * prm["contrast"] / 100.0)
+        img = ImageEnhance.Brightness(img).enhance(prm["brightness"] / 100.0)
+    ang = prm["rotate"] + (rnd.uniform(-prm["variance"], prm["variance"]) if prm["variance"] > 0 else 0.0)
+    if not prm["border"]:
+        if abs(ang) > 0.01:
+            img = img.rotate(ang, resample=Image.BICUBIC, expand=False, fillcolor=(250, 250, 247))
+        return img
+    mx, my = int(w * 0.035), int(h * 0.03)
+    bed = Image.new("RGB", (w + 2 * mx, h + 2 * my), (214, 214, 210))
+    ba = np.asarray(bed).astype(np.float32)
+    ba = np.clip(ba + rng.normal(0, 2.0, ba.shape[:2])[..., None].astype(np.float32), 0, 255)
+    bed = Image.fromarray(ba.astype(np.uint8))
+    sh = Image.new("RGB", bed.size, (214, 214, 210))
+    shd = ImageDraw.Draw(sh)
+    ox, oy = rnd.choice((-1, 1)) * int(w * 0.008), int(h * 0.01)
+    shd.rectangle((mx + ox, my + oy, mx + w + ox, my + h + oy), fill=(118, 118, 114))
+    sh = sh.filter(ImageFilter.GaussianBlur(12))
+    bed = Image.blend(bed, sh, 0.35)
+    sheet = img.rotate(ang, resample=Image.BICUBIC, expand=False, fillcolor=(250, 250, 247))
+    bed.paste(sheet, (mx, my))
+    bd = ImageDraw.Draw(bed)
+    bd.rectangle((mx, my, mx + w - 1, my + h - 1), outline=(168, 166, 160), width=2)
+    return bed
+
+
+def api_to_scanned(d):
+    """Convierte el PDF en otro que PARECE salido de un escáner real.
+    Parámetros editables en d['scan'] (ver _SCAN_DEFAULTS); sin ellos,
+    el resultado es el aspecto de siempre. El texto NO se desenfoca
+    más allá del desenfoque elegido: se sigue leyendo."""
+    import random
     doc = _open_tol(d)
-    mode = d.get("mode", "color")
+    prm = _scan_params(d)
     out = pymupdf.open()
     rnd = random.Random(20261017)
     for _pi, page in enumerate(doc):
-        pix = page.get_pixmap(matrix=pymupdf.Matrix(2.35, 2.35))
-        img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-        w, h = img.size
-        rng = np.random.default_rng(rnd.randrange(1 << 30))
-        a = np.asarray(img).astype(np.float32)
-        gx = np.linspace(rnd.uniform(0.96, 0.99), 1.0, w, dtype=np.float32)[None, :, None]
-        gy = np.linspace(1.0, rnd.uniform(0.97, 0.995), h, dtype=np.float32)[:, None, None]
-        yy, xx = np.mgrid[0:h, 0:w]
-        vig = 1 - 0.028 * (((xx - w / 2) / (w / 2)) ** 2 + ((yy - h / 2) / (h / 2)) ** 2)
-        a = a * gx * gy * vig[..., None].astype(np.float32)
-        a = np.clip(a * np.array([rnd.uniform(1.005, 1.02), 1.0, rnd.uniform(0.972, 0.99)], dtype=np.float32), 0, 255)
-        mot = rng.normal(0, 1, (h // 46 + 2, w // 46 + 2)).astype(np.float32)
-        mot = (mot - mot.min()) / (np.ptp(mot) + 1e-6)
-        mot = np.asarray(Image.fromarray((mot * 255).astype(np.uint8)).resize((w, h), Image.BICUBIC), dtype=np.float32) / 255.0
-        a = np.clip(a * (0.965 + 0.07 * mot[..., None]), 0, 255)
-        a = np.clip(a + rng.normal(0, 3.1, a.shape[:2])[..., None].astype(np.float32), 0, 255)
-        img = Image.fromarray(a.astype(np.uint8))
-        dr = ImageDraw.Draw(img, "RGBA")
-        for _ in range(rnd.randrange(6, 26)):
-            x0, y0 = rnd.uniform(0, w), rnd.uniform(0, h)
-            r0 = rnd.uniform(0.6, 2.2)
-            dr.ellipse((x0 - r0, y0 - r0, x0 + r0, y0 + r0), fill=(60, 55, 45, rnd.randrange(28, 70)))
-        img = img.filter(ImageFilter.GaussianBlur(0.35))
-        img = img.filter(ImageFilter.UnsharpMask(radius=2, percent=68, threshold=2))
-        if mode == "bw":
-            img = img.convert("L")
-            img = ImageEnhance.Contrast(img).enhance(1.22)
-            img = ImageEnhance.Brightness(img).enhance(1.03)
-            img = img.convert("RGB")
-        else:
-            img = ImageEnhance.Color(img).enhance(0.86)
-            img = ImageEnhance.Contrast(img).enhance(1.06)
-        mx, my = int(w * 0.035), int(h * 0.03)
-        bed = Image.new("RGB", (w + 2 * mx, h + 2 * my), (214, 214, 210))
-        ba = np.asarray(bed).astype(np.float32)
-        ba = np.clip(ba + rng.normal(0, 2.0, ba.shape[:2])[..., None].astype(np.float32), 0, 255)
-        bed = Image.fromarray(ba.astype(np.uint8))
-        sh = Image.new("RGB", bed.size, (214, 214, 210))
-        shd = ImageDraw.Draw(sh)
-        ox, oy = rnd.choice((-1, 1)) * int(w * 0.008), int(h * 0.01)
-        shd.rectangle((mx + ox, my + oy, mx + w + ox, my + h + oy), fill=(118, 118, 114))
-        sh = sh.filter(ImageFilter.GaussianBlur(12))
-        bed = Image.blend(bed, sh, 0.35)
-        ang = rnd.uniform(0.3, 0.9) * rnd.choice((-1, 1))
-        sheet = img.rotate(ang, resample=Image.BICUBIC, expand=False, fillcolor=(250, 250, 247))
-        bed.paste(sheet, (mx, my))
-        bd = ImageDraw.Draw(bed)
-        bd.rectangle((mx, my, mx + w - 1, my + h - 1), outline=(168, 166, 160), width=2)
+        bed = _scan_page(doc, _pi, prm, rnd)
         buf = io.BytesIO(); bed.save(buf, "JPEG", quality=80)
-        npg = out.new_page(width=page.rect.width * (w + 2 * mx) / w,
-                           height=page.rect.height * (h + 2 * my) / h)
+        fx = (bed.width / (prm["ppi"] / 72.0)) / page.rect.width
+        fy = (bed.height / (prm["ppi"] / 72.0)) / page.rect.height
+        npg = out.new_page(width=page.rect.width * fx, height=page.rect.height * fy)
         npg.insert_image(npg.rect, stream=buf.getvalue())
-        if d.get("_prog"): d["_prog"]((_pi + 1) * 100 // doc.page_count)
+        if d.get("_prog"): d["_prog"]((_pi + 1) * 100 // max(1, doc.page_count))
     return {"pdf": b64e(out.tobytes(garbage=3, deflate=True)), "pages": out.page_count}
+
+
+def api_scan_preview(d):
+    """Vista previa del efecto de escaneo sobre UNA página, con los
+    parámetros dados; imagen acotada para que responda al instante."""
+    import random
+    doc = _open_tol(d)
+    prm = _scan_params(d)
+    pno = max(0, min(int(d.get("page", 0)), doc.page_count - 1))
+    pw = doc[pno].rect.width
+    if pw > 0:
+        prm["ppi"] = min(prm["ppi"], 1150 * 72.0 / pw)
+    img = _scan_page(doc, pno, prm, random.Random(20261017))
+    buf = io.BytesIO(); img.save(buf, "PNG")
+    return {"png": b64e(buf.getvalue()), "page": pno, "pages": doc.page_count}
 
 def _skew_angle(imgL):
     """Ángulo de inclinación (grados) de una página en gris: proyección de
@@ -1336,7 +1596,7 @@ def api_delete_object(d):
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
                               graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
                               text=pymupdf.PDF_REDACT_TEXT_NONE)
-    return {"_raw_out": doc.tobytes(), "pages": doc.page_count}
+    return {"_raw_out": doc.tobytes(garbage=4, deflate=True), "pages": doc.page_count}
 
 
 def api_restyle_object(d):
@@ -1373,7 +1633,7 @@ def api_restyle_object(d):
     else:
         sh.finish(color=col, fill=None, width=wid)
     sh.commit()
-    return {"_raw_out": doc.tobytes(), "pages": doc.page_count}
+    return {"_raw_out": doc.tobytes(garbage=4, deflate=True), "pages": doc.page_count}
 
 
 def api_cert_scan(d):
@@ -1426,7 +1686,7 @@ def api_write_on_line(d):
     cx = (r[0] + r[2]) / 2.0
     ox = max(12.0, min(cx - tw / 2.0, page.rect.width - tw - 12))
     page.insert_text((ox, r[3] - 1.2), text, fontsize=size, fontname=fn, color=col)
-    return {"_raw_out": doc.tobytes(), "pages": doc.page_count}
+    return {"_raw_out": doc.tobytes(garbage=4, deflate=True), "pages": doc.page_count}
 
 def api_job_start(d):
     op = d.get("op") or ""
@@ -1514,6 +1774,8 @@ APIS = {"/api/open": api_open, "/api/info": api_info, "/api/render": api_render,
         "/api/images_to_pdf": api_images_to_pdf, "/api/text_to_pdf": api_text_to_pdf,
         "/api/form_fields": api_form_fields, "/api/fill_form": api_fill_form, "/api/extract_images": api_extract_images,
         "/api/to_scanned": api_to_scanned, "/api/deskew": api_deskew,
+        "/api/scan_preview": api_scan_preview, "/api/to_pptx": api_to_pptx,
+        "/api/office_to_pdf": api_office_to_pdf,
         "/api/fetch_doc": api_fetch_doc,
         "/api/stage_download": api_stage_download, "/api/winmode": api_winmode,
     "/api/cert_info": api_cert_info,
@@ -1672,7 +1934,15 @@ if __name__ == "__main__":
         for _intento in (1, 2):
             try: _os.remove(_marca)
             except Exception: pass
-            _hijo = _sp.Popen([sys.executable, _os.path.abspath(__file__), "--solo-ventana"])
+            _env = dict(_os.environ)
+            if _intento == 2:
+                # Modo seguro (1.31): sin GPU. El «access violation» de
+                # WebView2 en varias PC viene de la aceleración gráfica;
+                # este segundo intento la apaga antes de rendirse al
+                # respaldo Edge.
+                _env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = "--disable-gpu --disable-accelerated-2d-canvas"
+                _log("ventana propia: intento 2 en modo seguro (sin GPU)")
+            _hijo = _sp.Popen([sys.executable, _os.path.abspath(__file__), "--solo-ventana"], env=_env)
             _t0 = time.time()
             while time.time() - _t0 < 10:
                 if _os.path.exists(_marca):
@@ -1715,6 +1985,8 @@ if __name__ == "__main__":
         except Exception:
             pass
         try:
+            if _os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"):
+                _log("hijo en modo seguro (sin GPU): " + _os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"])
             _log("importando pywebview...")
             try:
                 from pythonnet import load as _pn_load
