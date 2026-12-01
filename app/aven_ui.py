@@ -265,7 +265,7 @@ body.rbedit .ribbon .grp{outline:1.5px dotted #CBD5E1;outline-offset:-1px}
   <div class="grp"><div class="rowbtns">
     <button class="bigbtn" id="bWord"><span class="ic"><svg width="27" height="27" viewBox="0 0 24 24"><path d="M6 2h8l4 4v16H6z" fill="#185ABD"/><path d="M14 2l4 4h-4z" fill="#7FB2F0"/><text x="11.8" y="18.6" font-size="10.5" font-weight="700" fill="#ffffff" text-anchor="middle" font-family="Arial, sans-serif">W</text></svg></span>a Word</button>
     <button class="bigbtn" id="bExcel"><span class="ic"><svg width="27" height="27" viewBox="0 0 24 24"><path d="M6 2h8l4 4v16H6z" fill="#107C41"/><path d="M14 2l4 4h-4z" fill="#9AD8B5"/><path d="M8.6 13.2h9.2M8.6 17h9.2M13.2 10.4v9.4" stroke="#ffffff" stroke-width="0.8" opacity="0.5"/><text x="11.4" y="10.6" font-size="8.6" font-weight="700" fill="#ffffff" text-anchor="middle" font-family="Arial, sans-serif">X</text></svg></span>a Excel</button>
-    <button class="bigbtn" id="bPpt"><span class="ic">📽️</span>a PowerPoint</button>
+    <button class="bigbtn" id="bPpt"><span class="ic"><svg width="27" height="27" viewBox="0 0 24 24"><path d="M6 2h8l4 4v16H6z" fill="#C43E1C"/><path d="M14 2l4 4h-4z" fill="#F0835C"/><text x="11.8" y="18.6" font-size="10.5" font-weight="700" fill="#ffffff" text-anchor="middle" font-family="Arial, sans-serif">P</text></svg></span>a PowerPoint</button>
     <button class="bigbtn" id="bToPng"><span class="ic">🖼️</span>a imágenes PNG</button>
     <button class="bigbtn" id="bExtImg"><span class="ic">🎞️</span>Extraer imágenes</button>
     <button class="bigbtn" id="bToTxt"><span class="ic">🔤</span>a texto</button>
