@@ -1310,9 +1310,18 @@ def api_winmode(d):
         return {"mode": "navegador"}
     try:
         import os as _o
-        okf = _o.path.join(_o.path.dirname(_o.path.abspath(__file__)), "aven_ventana.ok")
+        _dir = _o.path.dirname(_o.path.abspath(__file__))
+        okf = _o.path.join(_dir, "aven_ventana.ok")
         if _o.path.exists(okf) and _o.path.getmtime(okf) > _T0 - 120:
             return {"mode": "nativa"}
+        _det = ""
+        try:
+            with open(_o.path.join(_dir, "aven_ventana.log"), encoding="utf-8", errors="replace") as _f:
+                _lines = [ln.rstrip()[:220] for ln in _f if ln.strip()]
+            _det = "\n".join(_lines[-14:])
+        except Exception:
+            pass
+        return {"mode": "respaldo Edge", "detail": _det}
     except Exception:
         pass
     return {"mode": "respaldo Edge"}
@@ -1478,6 +1487,21 @@ def api_cert_bulk(d):
                                 oy = o["oy"] if o["oy"] else r[3] - size * 0.25
                                 page.insert_text((max(24.0, cx - tw / 2.0), oy), val,
                                                  fontsize=size, fontname=fn, color=o["color"])
+                _rect_pages = {}
+                for f in placed:
+                    if f.get("rect"):
+                        _rp = int(f.get("page") or 0)
+                        if _rp < doc.page_count:
+                            _rect_pages.setdefault(_rp, []).append(f["rect"])
+                for _rp, _rects in _rect_pages.items():
+                    _pg = doc[_rp]
+                    for _r in _rects:
+                        _pg.add_redact_annot(pymupdf.Rect(_r[0] - 0.8, _r[1] - 0.8, _r[2] + 0.8, _r[3] + 0.8))
+                    try:
+                        _pg.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                                             graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
+                    except Exception:
+                        _pg.apply_redactions()
                 for f in placed:
                     _c = _cert_colof(cols, low, f.get("name") or "")
                     _val = row.get(_c) if _c else ""
@@ -1492,12 +1516,22 @@ def api_cert_bulk(d):
                     except Exception: _col = (0, 0, 0)
                     _x = float(f.get("x") or 0); _y = float(f.get("y") or 0)
                     _al = f.get("align") or "centro"
-                    _mw = max(60.0, _page.rect.width - 48)
+                    _rect = f.get("rect")
+                    if _rect:
+                        _mw = min(_page.rect.width - 64, max((_rect[2] - _rect[0]) * 2.4, 150))
+                    else:
+                        _mw = max(60.0, _page.rect.width - 48)
                     while _size > 6.5 and pymupdf.get_text_length(_val, fontname=_fn, fontsize=_size) > _mw:
                         _size -= 0.5
                     _tw = pymupdf.get_text_length(_val, fontname=_fn, fontsize=_size)
-                    _ox = _x - _tw / 2.0 if _al == "centro" else (_x - _tw if _al == "derecha" else _x)
-                    _page.insert_text((max(12.0, _ox), _y + _size * 0.35), _val,
+                    if _rect:
+                        _cx = (_rect[0] + _rect[2]) / 2.0
+                        _ox = _cx - _tw / 2.0 if _al == "centro" else (_cx - _tw if _al == "derecha" else _rect[0])
+                        _oy = _rect[3] - _size * 0.22
+                    else:
+                        _ox = _x - _tw / 2.0 if _al == "centro" else (_x - _tw if _al == "derecha" else _x)
+                        _oy = _y + _size * 0.35
+                    _page.insert_text((max(12.0, _ox), _oy), _val,
                                       fontsize=_size, fontname=_fn, color=_col)
                 if fields:
                     for page in doc:
@@ -1644,6 +1678,56 @@ def api_cert_scan(d):
     npages = doc.page_count; doc.close()
     return {"pages": npages, "markers": sorted(slots.keys()), "form_fields": fields}
 
+def api_cert_probe(d):
+    """Sondea la línea de texto bajo el clic (x, y en puntos) en el
+    modelo: devuelve su texto, rectángulo, tamaño, negrita y color
+    reales, para que el Dato nazca con el estilo del propio modelo y
+    al generar se pueda borrar esa línea y escribir en su sitio."""
+    doc = pymupdf.open(stream=P(d), filetype="pdf")
+    if d.get("password") and doc.authenticate(d["password"]) <= 0:
+        raise ValueError("La contraseña no abre este PDF")
+    pno = int(d.get("page", 0))
+    if pno < 0 or pno >= doc.page_count:
+        raise ValueError("Página fuera de rango")
+    page = doc[pno]
+    x = float(d.get("x") or 0); y = float(d.get("y") or 0)
+    lines = []
+    for b in page.get_text("dict").get("blocks", []):
+        for ln in b.get("lines", []):
+            if ln.get("spans"):
+                lines.append(ln)
+    def _style(ln):
+        sp = max(ln["spans"], key=lambda s: s.get("size", 0))
+        fn = (sp.get("font") or "").lower()
+        col = int(sp.get("color") or 0)
+        return {"text": "".join(s.get("text", "") for s in ln["spans"]).strip(),
+                "rect": [round(v, 1) for v in ln["bbox"]],
+                "size": round(float(sp.get("size") or 16), 1),
+                "bold": any(k in fn for k in ("bold", "black", "heavy", "semibold")),
+                "color": "#%02x%02x%02x" % ((col >> 16) & 255, (col >> 8) & 255, col & 255),
+                "font": sp.get("font") or ""}
+    hit = None
+    for ln in lines:
+        r = ln["bbox"]
+        if r[0] - 3 <= x <= r[2] + 3 and r[1] - 3 <= y <= r[3] + 3:
+            hit = ln; break
+    if hit is None:
+        best = None; bestd = 1e9
+        for ln in lines:
+            r = ln["bbox"]
+            if r[0] - 46 <= x <= r[2] + 46:
+                dd = abs((r[1] + r[3]) / 2.0 - y)
+                if dd < bestd:
+                    bestd = dd; best = ln
+        if best is not None and bestd <= max(14.0, (best["bbox"][3] - best["bbox"][1]) * 1.1):
+            hit = best
+    doc.close()
+    if hit is None:
+        return {"found": False}
+    out = _style(hit); out["found"] = True
+    return out
+
+
 def api_cert_template(d):
     """Plantilla Excel lista para llenar: una columna por dato (los ubicados
     con clics y/o los marcadores) y dos filas de ejemplo."""
@@ -1780,7 +1864,7 @@ APIS = {"/api/open": api_open, "/api/info": api_info, "/api/render": api_render,
         "/api/stage_download": api_stage_download, "/api/winmode": api_winmode,
     "/api/cert_info": api_cert_info,
     "/api/cert_bulk": api_cert_bulk,
-    "/api/cert_scan": api_cert_scan,
+    "/api/cert_scan": api_cert_scan, "/api/cert_probe": api_cert_probe,
     "/api/cert_template": api_cert_template,
     "/api/object_at": api_object_at,
     "/api/delete_object": api_delete_object,
@@ -1931,7 +2015,7 @@ if __name__ == "__main__":
         _marca = _os.path.join(_dir, "aven_ventana.ok")
         _bien = False
         _hijo = None
-        for _intento in (1, 2):
+        for _intento in (1, 2, 3):
             try: _os.remove(_marca)
             except Exception: pass
             _env = dict(_os.environ)
@@ -1942,6 +2026,16 @@ if __name__ == "__main__":
                 # respaldo Edge.
                 _env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = "--disable-gpu --disable-accelerated-2d-canvas"
                 _log("ventana propia: intento 2 en modo seguro (sin GPU)")
+            if _intento == 3:
+                # Tercer intento (1.33): sin GPU y con la carpeta de
+                # datos de WebView2 en %TEMP%. Si la ruta por defecto
+                # del perfil está bloqueada o sin permiso en la PC, el
+                # control muere antes de cargar; en TEMP siempre puede
+                # escribir.
+                import tempfile as _tf2
+                _env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = "--disable-gpu --disable-accelerated-2d-canvas"
+                _env["WEBVIEW2_USER_DATA_FOLDER"] = _os.path.join(_tf2.gettempdir(), "AvenPDF-WV2")
+                _log("ventana propia: intento 3 (sin GPU, datos en TEMP)")
             _hijo = _sp.Popen([sys.executable, _os.path.abspath(__file__), "--solo-ventana"], env=_env)
             _t0 = time.time()
             while time.time() - _t0 < 10:
@@ -1954,7 +2048,7 @@ if __name__ == "__main__":
             if _bien:
                 break
             _log("ventana propia: intento %d sin senal; %s" % (_intento,
-                 "reintentando" if _intento == 1 else "va el respaldo"))
+                 "reintentando" if _intento < 3 else "va el respaldo"))
             try: _hijo.kill()
             except Exception: pass
             try: _hijo.wait(timeout=3)
@@ -1987,6 +2081,8 @@ if __name__ == "__main__":
         try:
             if _os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"):
                 _log("hijo en modo seguro (sin GPU): " + _os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"])
+            if _os.environ.get("WEBVIEW2_USER_DATA_FOLDER"):
+                _log("hijo: carpeta de datos WebView2 en " + _os.environ["WEBVIEW2_USER_DATA_FOLDER"])
             _log("importando pywebview...")
             try:
                 from pythonnet import load as _pn_load
