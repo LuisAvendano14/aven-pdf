@@ -223,6 +223,30 @@ def _open_tol(d):
         raise ValueError("El PDF está protegido con contraseña: escríbela en el campo de Acceso (pestaña Archivo) y vuelve a intentarlo.")
     return doc
 
+def _save_keep(doc, d, garbage=3):
+    """Guarda conservando la protección (regla 1.34): si el documento de
+    origen estaba cifrado y conocemos su contraseña, la salida sale
+    cifrada con la MISMA clave (AES-256). Editar jamás quita la
+    contraseña en silencio; solo api_decrypt («Quitar contraseña») la
+    elimina, y api_encrypt pone la nueva.
+    OJO: tras authenticate(), pymupdf ya no marca is_encrypted en el
+    documento abierto; por eso el cifrado se detecta sondeando los
+    bytes ORIGINALES del pedido, no el documento de trabajo."""
+    kw = dict(garbage=garbage, deflate=True)
+    pw = (d or {}).get("password") or ""
+    was_enc = False
+    if pw:
+        try:
+            _probe = pymupdf.open(stream=P(d), filetype="pdf")
+            was_enc = bool(_probe.is_encrypted or _probe.needs_pass)
+            _probe.close()
+        except Exception:
+            was_enc = False
+    if pw and was_enc:
+        kw.update(encryption=pymupdf.PDF_ENCRYPT_AES_256,
+                  user_pw=pw, owner_pw=pw)
+    return doc.tobytes(**kw)
+
 def api_rotate(d):
     # Con pymupdf (motor nativo): en archivos pesados tarda una fracción
     # de lo que tardaba pypdf reescribiendo el documento en Python puro.
@@ -231,7 +255,7 @@ def api_rotate(d):
     deg = int(d.get("degrees", 90))
     for i in idx:
         doc[i].set_rotation((doc[i].rotation + deg) % 360)
-    return {"_raw_out": doc.tobytes(garbage=4, deflate=True), "pages": doc.page_count}
+    return {"_raw_out": _save_keep(doc, d, garbage=4), "pages": doc.page_count}
 
 def api_delete_pages(d):
     doc = _open_tol(d)
@@ -239,7 +263,7 @@ def api_delete_pages(d):
     if not drop: raise ValueError("Indica qué páginas borrar")
     if len(drop) >= doc.page_count: raise ValueError("No puedes borrar todas las páginas")
     doc.select([i for i in range(doc.page_count) if i not in drop])
-    return {"_raw_out": doc.tobytes(garbage=4, deflate=True), "pages": doc.page_count}
+    return {"_raw_out": _save_keep(doc, d, garbage=4), "pages": doc.page_count}
 
 def api_watermark(d):
     doc = pymupdf.open(stream=P(d), filetype="pdf")
@@ -254,7 +278,7 @@ def api_watermark(d):
                          fill_opacity=op, stroke_opacity=op,
                          morph=(pt, pymupdf.Matrix(35)))
         if d.get("_prog"): d["_prog"]((_pi + 1) * 100 // max(1, doc.page_count))
-    return {"pdf": b64e(doc.tobytes(garbage=3, deflate=True)), "pages": doc.page_count}
+    return {"pdf": b64e(_save_keep(doc, d)), "pages": doc.page_count}
 
 def api_add_text(d):
     doc = pymupdf.open(stream=P(d), filetype="pdf")
@@ -283,7 +307,7 @@ def api_add_text(d):
                 x = 4
         page.insert_text((x, y), text, fontsize=size,
                          fontname=_fn, color=_col)
-    return {"pdf": b64e(doc.tobytes(garbage=3, deflate=True)), "pages": doc.page_count}
+    return {"pdf": b64e(_save_keep(doc, d)), "pages": doc.page_count}
 
 def api_watermark_image(d):
     """Marca de agua con imagen (logo/sello), centrada, en todas las páginas."""
@@ -314,7 +338,7 @@ def api_watermark_image(d):
         page.insert_image(rect, stream=img, keep_proportion=False,
                           overlay=True)
         if d.get("_prog"): d["_prog"]((_pi + 1) * 100 // max(1, doc.page_count))
-    return {"pdf": b64e(doc.tobytes(garbage=3, deflate=True)), "pages": doc.page_count}
+    return {"pdf": b64e(_save_keep(doc, d)), "pages": doc.page_count}
 
 def api_stamp(d):
     """Sello de firma tipo np_signature_stamp: nombre + fecha, marco fino."""
@@ -332,7 +356,7 @@ def api_stamp(d):
                      fontname="tiit", color=(0.1, 0.2, 0.45))
     page.insert_text((rect.x0 + 10, rect.y0 + 48), f"Firmado digitalmente · {fecha}",
                      fontsize=9, fontname="helv", color=(0.3, 0.3, 0.3))
-    return {"pdf": b64e(doc.tobytes(garbage=3, deflate=True)), "pages": doc.page_count}
+    return {"pdf": b64e(_save_keep(doc, d)), "pages": doc.page_count}
 
 def api_encrypt(d):
     if not (d.get("password") or ""):
@@ -398,7 +422,7 @@ def api_compress(d):
             continue
         _van += 1
         if d.get("_prog"): d["_prog"](_van * 100 // _tot)
-    out = doc.tobytes(garbage=4, deflate=True)
+    out = _save_keep(doc, d, garbage=4)
     if len(out) >= len(data):
         # Regla dura (1.31): jamás entregar un archivo igual o más pesado
         # que el original diciendo que se «comprimió».
@@ -561,7 +585,7 @@ def api_ocr_text(d):
 
 def api_ocr_pdf(d):
     """Crea un PDF buscable: imagen de la página + capa de texto invisible OCR."""
-    doc = pymupdf.open(stream=P(d), filetype="pdf")
+    doc = _open_tol(d)
     out = pymupdf.open()
     zoom = 3
     for _pi, page in enumerate(doc):
@@ -576,7 +600,7 @@ def api_ocr_pdf(d):
             np_.insert_text((x0, y0 + h * 0.85), text, fontsize=max(5, h * 0.8),
                            fontname="helv", render_mode=3)
         if d.get("_prog"): d["_prog"]((_pi + 1) * 100 // doc.page_count)
-    return {"pdf": b64e(out.tobytes(garbage=3, deflate=True)), "pages": out.page_count}
+    return {"pdf": b64e(_save_keep(out, d)), "pages": out.page_count}
 
 def api_replace_text(d):
     old = d.get("old") or ""; new = d.get("new")
@@ -595,7 +619,7 @@ def api_replace_text(d):
     for i, r in marks:
         fs = max(6, (r.y1 - r.y0) * 0.82)
         doc[i].insert_text((r.x0, r.y0 + fs), new, fontsize=fs, fontname="helv", color=(0, 0, 0))
-    return {"pdf": b64e(doc.tobytes(garbage=3, deflate=True)), "pages": doc.page_count, "replaced": count}
+    return {"pdf": b64e(_save_keep(doc, d)), "pages": doc.page_count, "replaced": count}
 
 
 def _fontname(span_font):
@@ -754,7 +778,7 @@ def api_edit_line(d):
                              pymupdf.Point(ox + dvx * tl + px * o, oy + dvy * tl + py * o))
                 sh.finish(color=col, width=wln, closePath=False)
             sh.commit()
-    return {"_raw_out": doc.tobytes(garbage=3, deflate=True), "pages": doc.page_count}
+    return {"_raw_out": _save_keep(doc, d), "pages": doc.page_count}
 
 
 def api_place_image(d):
@@ -785,7 +809,7 @@ def api_place_image(d):
     rect = pymupdf.Rect(cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2)
     buf = io.BytesIO(); im.save(buf, format="PNG")
     page.insert_image(rect, stream=buf.getvalue())
-    return {"_raw_out": doc.tobytes(garbage=4, deflate=True), "pages": doc.page_count}
+    return {"_raw_out": _save_keep(doc, d, garbage=4), "pages": doc.page_count}
 
 
 def api_draw_strokes(d):
@@ -812,7 +836,7 @@ def api_draw_strokes(d):
             sh.finish(color=col, width=w, stroke_opacity=op,
                       lineCap=1, lineJoin=1, closePath=False)
     sh.commit()
-    return {"_raw_out": doc.tobytes(garbage=4, deflate=True), "pages": doc.page_count}
+    return {"_raw_out": _save_keep(doc, d, garbage=4), "pages": doc.page_count}
 
 def api_make_cert(d):
     """Genera un certificado personal autofirmado (.pfx) para firmar PDFs."""
@@ -1197,7 +1221,7 @@ def api_to_scanned(d):
         npg = out.new_page(width=page.rect.width * fx, height=page.rect.height * fy)
         npg.insert_image(npg.rect, stream=buf.getvalue())
         if d.get("_prog"): d["_prog"]((_pi + 1) * 100 // max(1, doc.page_count))
-    return {"pdf": b64e(out.tobytes(garbage=3, deflate=True)), "pages": out.page_count}
+    return {"pdf": b64e(_save_keep(out, d)), "pages": out.page_count}
 
 
 def api_scan_preview(d):
@@ -1268,7 +1292,7 @@ def api_deskew(d):
         buf = io.BytesIO(); img.save(buf, "JPEG", quality=80)
         npg = out.new_page(width=page.rect.width, height=page.rect.height)
         npg.insert_image(npg.rect, stream=buf.getvalue())
-    return {"pdf": b64e(out.tobytes(garbage=3, deflate=True)), "fixed": fixed, "pages": out.page_count}
+    return {"pdf": b64e(_save_keep(out, d)), "fixed": fixed, "pages": out.page_count}
 
 # ===== Trabajos largos con progreso (1.8) =====
 # Las operaciones que pueden tardar (comprimir, OCR, enderezar...) corren en
@@ -1434,6 +1458,160 @@ def _cert_fname(base, used):
     used.add(name.lower())
     return name + ".pdf"
 
+def _cert_validate(cols, low, rows, slots, placed, wnames):
+    """Regla 1.34: ningún certificado sale incompleto. Si falta una
+    columna del Excel o hay filas sin dato en un campo obligatorio, se
+    bloquea la generación diciendo exactamente qué falta."""
+    needed = list(slots.keys()) + [f.get("name") or "" for f in placed] \
+        + sorted(wnames)
+    seen = set(); faltan = []; vacios = []
+    for nm in needed:
+        nm = (nm or "").strip()
+        if not nm or nm.lower() in seen: continue
+        seen.add(nm.lower())
+        c = _cert_colof(cols, low, nm)
+        if not c:
+            faltan.append(nm); continue
+        n = sum(1 for r in rows if not str(r.get(c) or "").strip())
+        if n: vacios.append("«%s» (%d de %d filas sin dato)" % (nm, n, len(rows)))
+    if faltan or vacios:
+        msg = "No se generaron los certificados: faltan datos obligatorios."
+        if faltan:
+            msg += " Columnas que no están en el Excel: " + \
+                ", ".join("«%s»" % f for f in faltan) + "."
+        if vacios:
+            msg += " Datos vacíos: " + ", ".join(vacios) + "."
+        msg += " Completa la base y vuelve a intentarlo."
+        raise ValueError(msg)
+
+
+def _cert_fill_doc(tpl, row, cols, low, slots, placed, fields):
+    """Rellena UN certificado (una fila) sobre el modelo: el
+    mismo camino que usa el lote y la vista previa."""
+    doc = pymupdf.open(stream=tpl, filetype="pdf")
+    for nm, occs in slots.items():
+        c = _cert_colof(cols, low, nm)
+        val = row.get(c) if c else ""
+        by_page = {}
+        for o in occs: by_page.setdefault(o["p"], []).append(o)
+        for pno, olist in by_page.items():
+            page = doc[pno]
+            for o in olist:
+                r = o["r"]
+                page.add_redact_annot(pymupdf.Rect(r[0] - 0.6, r[1] - 0.6, r[2] + 0.6, r[3] + 0.6))
+            try:
+                page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                                      graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
+            except Exception:
+                page.apply_redactions()
+            if val:
+                for o in olist:
+                    r = o["r"]
+                    low_f = (o["font"] or "").lower()
+                    bold = any(k in low_f for k in ("bold", "black", "heavy", "semibold"))
+                    ital = ("italic" in low_f) or ("oblique" in low_f)
+                    fn = _fontpick(o["font"], None, bold, ital)
+                    size = float(o["size"])
+                    max_w = min(page.rect.width - 64, max((r[2] - r[0]) * 2.4, 150))
+                    while size > 6.5 and pymupdf.get_text_length(val, fontname=fn, fontsize=size) > max_w:
+                        size -= 0.5
+                    tw = pymupdf.get_text_length(val, fontname=fn, fontsize=size)
+                    cx = (r[0] + r[2]) / 2.0
+                    oy = o["oy"] if o["oy"] else r[3] - size * 0.25
+                    page.insert_text((max(24.0, cx - tw / 2.0), oy), val,
+                                     fontsize=size, fontname=fn, color=o["color"])
+    _rect_pages = {}
+    for f in placed:
+        if f.get("rect"):
+            _rp = int(f.get("page") or 0)
+            if _rp < doc.page_count:
+                _rect_pages.setdefault(_rp, []).append(f["rect"])
+    for _rp, _rects in _rect_pages.items():
+        _pg = doc[_rp]
+        for _r in _rects:
+            _pg.add_redact_annot(pymupdf.Rect(_r[0] - 0.8, _r[1] - 0.8, _r[2] + 0.8, _r[3] + 0.8))
+        try:
+            _pg.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                                 graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
+        except Exception:
+            _pg.apply_redactions()
+    for f in placed:
+        _c = _cert_colof(cols, low, f.get("name") or "")
+        _val = row.get(_c) if _c else ""
+        if not _val: continue
+        _pno = int(f.get("page") or 0)
+        if _pno >= doc.page_count: continue
+        _page = doc[_pno]
+        _size = float(f.get("size") or 16)
+        _fn = "hebo" if f.get("bold") else "helv"
+        _hx = (f.get("color") or "#000000").lstrip("#")
+        try: _col = tuple(int(_hx[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+        except Exception: _col = (0, 0, 0)
+        _x = float(f.get("x") or 0); _y = float(f.get("y") or 0)
+        _al = f.get("align") or "centro"
+        _rect = f.get("rect")
+        if _rect:
+            _mw = min(_page.rect.width - 64, max((_rect[2] - _rect[0]) * 2.4, 150))
+        else:
+            _mw = max(60.0, _page.rect.width - 48)
+        while _size > 6.5 and pymupdf.get_text_length(_val, fontname=_fn, fontsize=_size) > _mw:
+            _size -= 0.5
+        _tw = pymupdf.get_text_length(_val, fontname=_fn, fontsize=_size)
+        if _rect:
+            _cx = (_rect[0] + _rect[2]) / 2.0
+            _ox = _cx - _tw / 2.0 if _al == "centro" else (_cx - _tw if _al == "derecha" else _rect[0])
+            _oy = _rect[3] - _size * 0.22
+        else:
+            _ox = _x - _tw / 2.0 if _al == "centro" else (_x - _tw if _al == "derecha" else _x)
+            _oy = _y + _size * 0.35
+        _page.insert_text((max(12.0, _ox), _oy), _val,
+                          fontsize=_size, fontname=_fn, color=_col)
+    if fields:
+        for page in doc:
+            for w in page.widgets() or []:
+                c = _cert_colof(cols, low, w.field_name)
+                if c:
+                    try:
+                        w.field_value = row.get(c) or ""; w.update()
+                    except Exception:
+                        pass
+    return doc
+
+
+def api_cert_preview(d):
+    """Vista previa (1.34): rellena la PRIMERA fila de la base sobre el
+    modelo — con la misma validación y el mismo relleno del lote — y
+    devuelve la imagen de la página del primer dato, para revisar antes
+    de procesar todo el lote."""
+    tpl = _cert_tpl(d)
+    xl = b64d(d.get("excel") or "")
+    if not xl: raise ValueError("Falta la base de datos Excel")
+    cols, rows = _cert_read_excel(xl)
+    if not rows: raise ValueError("La base Excel no tiene filas de datos")
+    low = {c.lower(): c for c in cols}
+    base_doc = pymupdf.open(stream=tpl, filetype="pdf")
+    slots, fields = _cert_slots(base_doc)
+    _wnames = set()
+    for _pg in base_doc:
+        for _w in (_pg.widgets() or []):
+            if _w.field_name: _wnames.add(_w.field_name)
+    base_doc.close()
+    placed = [f for f in (d.get("fields") or []) if (f.get("name") or "").strip()]
+    if not slots and not fields and not placed:
+        raise ValueError("El modelo no tiene marcadores {{...}} ni campos ubicados con clics: ubica los datos primero")
+    _cert_validate(cols, low, rows, slots, placed, _wnames)
+    row = rows[0]
+    doc = _cert_fill_doc(tpl, row, cols, low, slots, placed, fields)
+    pno = int(placed[0].get("page") or 0) if placed else 0
+    if pno >= doc.page_count: pno = 0
+    pix = doc[pno].get_pixmap(matrix=pymupdf.Matrix(1.6, 1.6))
+    img = b64e(pix.tobytes("png"))
+    name_col = d.get("name_col") or (cols[0] if cols else None)
+    who = (row.get(name_col) or "") if name_col else ""
+    doc.close()
+    return {"img": img, "who": who, "rows": len(rows)}
+
+
 def api_cert_bulk(d):
     tpl = _cert_tpl(d)
     xl = b64d(d.get("excel") or "")
@@ -1444,10 +1622,16 @@ def api_cert_bulk(d):
     if _lim > 0: rows = rows[:_lim]
     name_col = d.get("name_col") or (cols[0] if cols else None)
     base_doc = pymupdf.open(stream=tpl, filetype="pdf")
-    slots, fields = _cert_slots(base_doc); base_doc.close()
+    slots, fields = _cert_slots(base_doc)
+    _wnames = set()
+    for _pg in base_doc:
+        for _w in (_pg.widgets() or []):
+            if _w.field_name: _wnames.add(_w.field_name)
+    base_doc.close()
     placed = [f for f in (d.get("fields") or []) if (f.get("name") or "").strip()]
     if not slots and not fields and not placed:
         raise ValueError("El modelo no tiene marcadores {{...}} ni campos ubicados con clics: ubica los datos primero")
+    _cert_validate(cols, low, rows, slots, placed, _wnames)
     cb = d.get("_prog")
     tmpdir = _tf.mkdtemp(prefix="aven_cert_")
     zpath = _os.path.join(tmpdir, "certificados.zip")
@@ -1455,93 +1639,7 @@ def api_cert_bulk(d):
     try:
         with _zf.ZipFile(zpath, "w", _zf.ZIP_DEFLATED, compresslevel=6) as z:
             for i, row in enumerate(rows):
-                doc = pymupdf.open(stream=tpl, filetype="pdf")
-                for nm, occs in slots.items():
-                    c = _cert_colof(cols, low, nm)
-                    val = row.get(c) if c else ""
-                    by_page = {}
-                    for o in occs: by_page.setdefault(o["p"], []).append(o)
-                    for pno, olist in by_page.items():
-                        page = doc[pno]
-                        for o in olist:
-                            r = o["r"]
-                            page.add_redact_annot(pymupdf.Rect(r[0] - 0.6, r[1] - 0.6, r[2] + 0.6, r[3] + 0.6))
-                        try:
-                            page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
-                                                  graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
-                        except Exception:
-                            page.apply_redactions()
-                        if val:
-                            for o in olist:
-                                r = o["r"]
-                                low_f = (o["font"] or "").lower()
-                                bold = any(k in low_f for k in ("bold", "black", "heavy", "semibold"))
-                                ital = ("italic" in low_f) or ("oblique" in low_f)
-                                fn = _fontpick(o["font"], None, bold, ital)
-                                size = float(o["size"])
-                                max_w = min(page.rect.width - 64, max((r[2] - r[0]) * 2.4, 150))
-                                while size > 6.5 and pymupdf.get_text_length(val, fontname=fn, fontsize=size) > max_w:
-                                    size -= 0.5
-                                tw = pymupdf.get_text_length(val, fontname=fn, fontsize=size)
-                                cx = (r[0] + r[2]) / 2.0
-                                oy = o["oy"] if o["oy"] else r[3] - size * 0.25
-                                page.insert_text((max(24.0, cx - tw / 2.0), oy), val,
-                                                 fontsize=size, fontname=fn, color=o["color"])
-                _rect_pages = {}
-                for f in placed:
-                    if f.get("rect"):
-                        _rp = int(f.get("page") or 0)
-                        if _rp < doc.page_count:
-                            _rect_pages.setdefault(_rp, []).append(f["rect"])
-                for _rp, _rects in _rect_pages.items():
-                    _pg = doc[_rp]
-                    for _r in _rects:
-                        _pg.add_redact_annot(pymupdf.Rect(_r[0] - 0.8, _r[1] - 0.8, _r[2] + 0.8, _r[3] + 0.8))
-                    try:
-                        _pg.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
-                                             graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
-                    except Exception:
-                        _pg.apply_redactions()
-                for f in placed:
-                    _c = _cert_colof(cols, low, f.get("name") or "")
-                    _val = row.get(_c) if _c else ""
-                    if not _val: continue
-                    _pno = int(f.get("page") or 0)
-                    if _pno >= doc.page_count: continue
-                    _page = doc[_pno]
-                    _size = float(f.get("size") or 16)
-                    _fn = "hebo" if f.get("bold") else "helv"
-                    _hx = (f.get("color") or "#000000").lstrip("#")
-                    try: _col = tuple(int(_hx[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
-                    except Exception: _col = (0, 0, 0)
-                    _x = float(f.get("x") or 0); _y = float(f.get("y") or 0)
-                    _al = f.get("align") or "centro"
-                    _rect = f.get("rect")
-                    if _rect:
-                        _mw = min(_page.rect.width - 64, max((_rect[2] - _rect[0]) * 2.4, 150))
-                    else:
-                        _mw = max(60.0, _page.rect.width - 48)
-                    while _size > 6.5 and pymupdf.get_text_length(_val, fontname=_fn, fontsize=_size) > _mw:
-                        _size -= 0.5
-                    _tw = pymupdf.get_text_length(_val, fontname=_fn, fontsize=_size)
-                    if _rect:
-                        _cx = (_rect[0] + _rect[2]) / 2.0
-                        _ox = _cx - _tw / 2.0 if _al == "centro" else (_cx - _tw if _al == "derecha" else _rect[0])
-                        _oy = _rect[3] - _size * 0.22
-                    else:
-                        _ox = _x - _tw / 2.0 if _al == "centro" else (_x - _tw if _al == "derecha" else _x)
-                        _oy = _y + _size * 0.35
-                    _page.insert_text((max(12.0, _ox), _oy), _val,
-                                      fontsize=_size, fontname=_fn, color=_col)
-                if fields:
-                    for page in doc:
-                        for w in page.widgets() or []:
-                            c = _cert_colof(cols, low, w.field_name)
-                            if c:
-                                try:
-                                    w.field_value = row.get(c) or ""; w.update()
-                                except Exception:
-                                    pass
+                doc = _cert_fill_doc(tpl, row, cols, low, slots, placed, fields)
                 z.writestr(_cert_fname(row.get(name_col) if name_col else "", used),
                            doc.tobytes(garbage=3, deflate=True))
                 doc.close()
@@ -1630,7 +1728,7 @@ def api_delete_object(d):
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
                               graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
                               text=pymupdf.PDF_REDACT_TEXT_NONE)
-    return {"_raw_out": doc.tobytes(garbage=4, deflate=True), "pages": doc.page_count}
+    return {"_raw_out": _save_keep(doc, d, garbage=4), "pages": doc.page_count}
 
 
 def api_restyle_object(d):
@@ -1667,7 +1765,7 @@ def api_restyle_object(d):
     else:
         sh.finish(color=col, fill=None, width=wid)
     sh.commit()
-    return {"_raw_out": doc.tobytes(garbage=4, deflate=True), "pages": doc.page_count}
+    return {"_raw_out": _save_keep(doc, d, garbage=4), "pages": doc.page_count}
 
 
 def api_cert_scan(d):
@@ -1770,7 +1868,7 @@ def api_write_on_line(d):
     cx = (r[0] + r[2]) / 2.0
     ox = max(12.0, min(cx - tw / 2.0, page.rect.width - tw - 12))
     page.insert_text((ox, r[3] - 1.2), text, fontsize=size, fontname=fn, color=col)
-    return {"_raw_out": doc.tobytes(garbage=4, deflate=True), "pages": doc.page_count}
+    return {"_raw_out": _save_keep(doc, d, garbage=4), "pages": doc.page_count}
 
 def api_job_start(d):
     op = d.get("op") or ""
@@ -1864,6 +1962,7 @@ APIS = {"/api/open": api_open, "/api/info": api_info, "/api/render": api_render,
         "/api/stage_download": api_stage_download, "/api/winmode": api_winmode,
     "/api/cert_info": api_cert_info,
     "/api/cert_bulk": api_cert_bulk,
+    "/api/cert_preview": api_cert_preview,
     "/api/cert_scan": api_cert_scan, "/api/cert_probe": api_cert_probe,
     "/api/cert_template": api_cert_template,
     "/api/object_at": api_object_at,
