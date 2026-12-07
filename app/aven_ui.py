@@ -849,7 +849,7 @@ $("openPwCancel").onclick=()=>{ $("openPwDlg").style.display="none"; pendingOpen
 $("openPwIn").addEventListener("keydown",e=>{ if(e.key==="Enter")$("openPwOk").click(); });
 $("file").addEventListener("change",async e=>{ const fs=[...e.target.files]; e.target.value=""; if(!fs.length)return;
   if(fs.length===1 && !(cur||curDocId)){ singleOpen(fs[0]); return; }
-  fileHandle=null; handleChosenFiles(fs); });
+  handleChosenFiles(fs); });
 document.getElementById('bOpenLbl').addEventListener("click",async e=>{
   if(!window.showOpenFilePicker) return;
   e.preventDefault();
@@ -860,7 +860,7 @@ document.getElementById('bOpenLbl').addEventListener("click",async e=>{
       wipeViewer("Cargando "+fs[0].name+"…");
       run(async()=>{ await tryOpen(await readB64(fs[0]), fs[0].name, "PDF cargado ✔ (con Guardar podrás reemplazar el original)"); });
       return; }
-    fileHandle=null; handleChosenFiles(fs);
+    handleChosenFiles(fs);
   }catch(err){ if(err&&err.name==="AbortError")return; $("file").click(); }
 });
 $("bClose").onclick=async()=>{ if(!await guardCambios())return; cur=null; curDocId=null; pages=0; page=0; lastToc=[];
@@ -912,7 +912,7 @@ viewer.addEventListener("drop",e=>{ e.preventDefault(); const fs=[...e.dataTrans
     if(item&&item.getAsFileSystemHandle){ item.getAsFileSystemHandle().then(h=>{ fileHandle=(h&&h.kind==="file")?h:null; }).catch(()=>{ fileHandle=null; }); }
     else fileHandle=null;
     run(async()=>{ await tryOpen(await readB64(f), f.name, "PDF cargado ✔"); }); return; }
-  fileHandle=null; handleChosenFiles(fs); });
+  handleChosenFiles(fs); });
 async function doUndo(){ if(pendingStrokes()){ drawStrokes[drawPageNow].pop(); drawPaint(); updHist(); status("Último trazo deshecho ✏️ (ese trazo aún no se había aplicado al PDF)"); return; }
   if(!histU.length){ status("No hay cambios que deshacer."); return; }
   const s=histU.pop(); const j=await call("/api/fetch_doc",{doc_id:s.doc_id});
@@ -965,7 +965,7 @@ function askInfo(msg){ return new Promise(res=>{ cfRes=res; $("cfMsg").textConte
   $("cfOk").textContent="Entendido"; $("cfCancel").style.display="none"; $("cfDlg").style.display="flex"; }); }
 let cfChoiceRes=null;
 function askSaveChoice(m){ return new Promise(res=>{ cfChoiceRes=res; $("cfMsg").textContent=m;
-  $("cfOk").textContent="Descartar"; $("cfCancel").textContent="Cancelar"; $("cfSave").style.display=""; $("cfDlg").style.display="flex"; }); }
+  $("cfOk").textContent="Descartar"; $("cfCancel").textContent="Cancelar"; $("cfCancel").style.display=""; $("cfSave").style.display=""; $("cfDlg").style.display="flex"; }); }
 function cfDone(v){ $("cfDlg").style.display="none"; $("cfSave").style.display="none";
   if(cfChoiceRes){ const r=cfChoiceRes; cfChoiceRes=null; r(v); return; }
   if(cfRes){ const r=cfRes; cfRes=null; r(v===true); } }
@@ -1247,7 +1247,7 @@ async function doSave(){ await need();
     let h; try{ h=await window.showSaveFilePicker({suggestedName:curName,types:[{description:"PDF",accept:{"application/pdf":[".pdf"]}}]}); }
     catch(_){ status("Guardado cancelado: no se eligió ningún archivo."); return; }
     await writeOriginal(h); return; }
-  downloadCurrent(); }
+  await downloadCurrent(); }
 $("bSave").onclick=()=>run(doSave);
 $("pwOkBtn").onclick=()=>{ $("pwDlg").style.display="none"; };
 let ciItems=[], ciDragI=-1;
@@ -1355,7 +1355,7 @@ $("pgOk").onclick=()=>run(async()=>{
   else { spec=$("pgList").value.trim(); if(!spec)throw new Error("Escribe las páginas, p. ej. 2, 5, 7"); }
   $("pgDlg").style.display="none";
   if(pgKind==="extract"){ const j=await call("/api/extract",{pdf:cur,pages:spec});
-    await adopt(j,"extraido.pdf"); fileHandle=null; status("Páginas extraídas ✔ (documento nuevo, sin vínculo con el original)"); }
+    fileHandle=null; await adopt(j,"extraido.pdf"); status("Páginas extraídas ✔ (documento nuevo, sin vínculo con el original)"); }
   else { const j=await call("/api/delete_pages",{pdf:cur,pages:spec});
     await adopt(j,curName,true); status("Páginas borradas ✔"); }
 });
@@ -1428,9 +1428,9 @@ async function doMergeAdopt(){ if(!mgItems.length)throw new Error("Añade al men
   ids=ids.filter(Boolean);
   if(!ids.length)throw new Error("No hay ningún PDF para unir");
   $("mgDlg").style.display="none";
-  fileHandle=null; // 1.31: el combinado ya no es el original de ningún archivo
   const j=await callLong("/api/merge",{doc_ids:ids,light:1},"Unir los PDF");
   if(!j||(!j.doc_id&&!j.pdf))throw new Error("La unión no devolvió un documento: inténtalo de nuevo.");
+  fileHandle=null; // El combinado no está vinculado a un original.
   await adopt(j, (cur&&!mgExcludeCur)?curName:"unido.pdf");
   status("PDFs unidos ✔"+((cur&&!mgExcludeCur)?" ("+nota+" del documento que tenías)":"")+" — "+j.pages+" páginas en total"); }
 $("mgOk").onclick=()=>run(doMergeAdopt);

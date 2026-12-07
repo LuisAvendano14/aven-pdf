@@ -174,14 +174,14 @@ def _writer_out(w, r, d, encrypt=True):
     if md:
         try: w.add_metadata(md)
         except Exception: pass
-    if encrypt and getattr(r, "is_encrypted", False):
+    if encrypt and r.is_encrypted:
         pw = d.get("password") or ""
-        if pw:
-            try:
-                w.encrypt(pw, pw, permissions_flag=r.user_access_permissions)
-            except Exception:
-                try: w.encrypt(pw, pw)
-                except Exception: pass
+        permissions = r.user_access_permissions
+        if permissions is None:
+            raise ValueError("No se pudieron conservar los permisos del PDF protegido.")
+        # Una copia nueva no puede recuperar una clave de propietario distinta.
+        owner_pw = pw if r.decrypt(pw) == 2 and pw else uuid.uuid4().hex
+        w.encrypt(pw, owner_pw, permissions_flag=permissions, algorithm="AES-256")
     buf = io.BytesIO(); w.write(buf)
     return buf.getvalue()
 
@@ -203,6 +203,8 @@ def api_merge(d):
     _first = None
     for _k, item in enumerate(_items, 1):
         r = _reader(d, item if isinstance(item, (bytes, bytearray)) else b64d(item))
+        if r.is_encrypted:
+            raise ValueError("No se combinaron los archivos: al unir PDFs no se pueden conservar las protecciones individuales.")
         if _first is None: _first = r
         w.append(r)
         if d.get("_prog"): d["_prog"](_k * 100 // max(1, len(_items)))
@@ -267,32 +269,23 @@ def _open_tol(d):
         raise ValueError("El PDF está protegido con contraseña: escríbela en el campo de Acceso (pestaña Archivo) y vuelve a intentarlo.")
     return doc
 
-def _save_keep(doc, d, garbage=3):
-    """Guarda conservando la protección (regla 1.34): si el documento de
-    origen estaba cifrado y conocemos su contraseña, la salida sale
-    cifrada con la MISMA clave (AES-256). Editar jamás quita la
-    contraseña en silencio; solo api_decrypt («Quitar contraseña») la
-    elimina, y api_encrypt pone la nueva.
-    OJO: tras authenticate(), pymupdf ya no marca is_encrypted en el
-    documento abierto; por eso el cifrado se detecta sondeando los
-    bytes ORIGINALES del pedido, no el documento de trabajo."""
-    kw = dict(garbage=garbage, deflate=True)
-    pw = (d or {}).get("password") or ""
-    was_enc = False; perms = None
-    if pw:
-        try:
-            _probe = pymupdf.open(stream=P(d), filetype="pdf")
-            was_enc = bool(_probe.is_encrypted or _probe.needs_pass)
-            if was_enc and _probe.authenticate(pw) > 0:
-                perms = _probe.permissions
-            _probe.close()
-        except Exception:
-            was_enc = False
-    if pw and was_enc:
-        kw.update(encryption=pymupdf.PDF_ENCRYPT_AES_256,
-                  user_pw=pw, owner_pw=pw)
-        if perms is not None:
-            kw["permissions"] = perms
+def _save_keep(doc, d, garbage=3, new_document=False):
+    """Conserva el cifrado original; una copia reconstruida queda en AES-256."""
+    kw = dict(garbage=garbage, deflate=True, encryption=pymupdf.PDF_ENCRYPT_KEEP)
+    if new_document:
+        r = _reader(d)
+        if r.is_encrypted:
+            pw = d.get("password") or ""
+            permissions = r.user_access_permissions
+            if permissions is None:
+                raise ValueError("No se pudieron conservar los permisos del PDF protegido.")
+            owner_pw = pw if r.decrypt(pw) == 2 and pw else uuid.uuid4().hex
+            # MuPDF usa un entero firmado de 32 bits para los permisos.
+            mask = int(permissions) & 0xFFFFFFFF
+            if mask >= 0x80000000:
+                mask -= 0x100000000
+            kw.update(encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw=pw,
+                      owner_pw=owner_pw, permissions=mask)
     return doc.tobytes(**kw)
 
 def api_rotate(d):
@@ -661,7 +654,7 @@ def api_ocr_pdf(d):
             np_.insert_text((x0, y0 + h * 0.85), text, fontsize=max(5, h * 0.8),
                            fontname="helv", render_mode=3)
         if d.get("_prog"): d["_prog"]((_pi + 1) * 100 // doc.page_count)
-    return {"pdf": b64e(_save_keep(out, d)), "pages": out.page_count}
+    return {"pdf": b64e(_save_keep(out, d, new_document=True)), "pages": out.page_count}
 
 def api_replace_text(d):
     old = d.get("old") or ""; new = d.get("new")
@@ -941,14 +934,14 @@ def api_insert_pdf(d):
     """Inserta todas las páginas de otro PDF justo después de la página 'at' (0-based)."""
     main = _reader(d)
     other = _reader(d, b64d(d["other"]))
+    if other.is_encrypted:
+        raise ValueError("No se insertó el PDF: no se puede conservar la protección independiente de sus páginas.")
     at = int(d.get("at", 0))
     w = PdfWriter()
-    if at < 0:
-        for q in other.pages: w.add_page(q)
-    for i, p in enumerate(main.pages):
-        w.add_page(p)
-        if i == at:
-            for q in other.pages: w.add_page(q)
+    if not -1 <= at < len(main.pages):
+        raise ValueError("Indica una página válida para insertar el PDF.")
+    w.append(main)
+    w.merge(at + 1, other)
     return {"pdf": b64e(_writer_out(w, main, d)), "pages": len(w.pages), "inserted": len(other.pages)}
 
 def api_reorder(d):
@@ -1280,7 +1273,7 @@ def api_to_scanned(d):
         npg = out.new_page(width=page.rect.width * fx, height=page.rect.height * fy)
         npg.insert_image(npg.rect, stream=buf.getvalue())
         if d.get("_prog"): d["_prog"]((_pi + 1) * 100 // max(1, doc.page_count))
-    return {"pdf": b64e(_save_keep(out, d)), "pages": out.page_count}
+    return {"pdf": b64e(_save_keep(out, d, new_document=True)), "pages": out.page_count}
 
 
 def api_scan_preview(d):
@@ -1351,7 +1344,7 @@ def api_deskew(d):
         buf = io.BytesIO(); img.save(buf, "JPEG", quality=80)
         npg = out.new_page(width=page.rect.width, height=page.rect.height)
         npg.insert_image(npg.rect, stream=buf.getvalue())
-    return {"pdf": b64e(_save_keep(out, d)), "fixed": fixed, "pages": out.page_count}
+    return {"pdf": b64e(_save_keep(out, d, new_document=True)), "fixed": fixed, "pages": out.page_count}
 
 # ===== Trabajos largos con progreso (1.8) =====
 # Las operaciones que pueden tardar (comprimir, OCR, enderezar...) corren en
