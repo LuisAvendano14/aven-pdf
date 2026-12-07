@@ -143,6 +143,49 @@ def api_render(d):
                 RENDER_CACHE_BYTES[0] -= len(_v["png"])
     return out
 
+def _reader(d, data=None):
+    """PdfReader que SÍ descifra (1.35): si el PDF está protegido, lo
+    abre con la contraseña del pedido y, si no abre, el error sale en
+    español. Antes extraer/dividir/reordenar fallaban con cualquier
+    PDF protegido, incluso con la clave correcta."""
+    r = PdfReader(io.BytesIO(P(d) if data is None else data))
+    if r.is_encrypted:
+        try: ok = r.decrypt(d.get("password") or "")
+        except Exception: ok = 0
+        if not ok:
+            raise ValueError("El PDF está protegido con contraseña: ábrelo primero con su contraseña.")
+    return r
+
+
+def _meta_de(r):
+    try:
+        return {k: v for k, v in (r.metadata or {}).items()
+                if v and k != "/Producer"}
+    except Exception:
+        return {}
+
+
+def _writer_out(w, r, d, encrypt=True):
+    """Escribe el PdfWriter conservando los metadatos del origen y, si
+    estaba cifrado, su protección: misma clave conocida y los permisos
+    originales. (La clave de propietario original no se puede leer del
+    archivo — va con hash —: se reaplica la clave conocida.)"""
+    md = _meta_de(r)
+    if md:
+        try: w.add_metadata(md)
+        except Exception: pass
+    if encrypt and getattr(r, "is_encrypted", False):
+        pw = d.get("password") or ""
+        if pw:
+            try:
+                w.encrypt(pw, pw, permissions_flag=r.user_access_permissions)
+            except Exception:
+                try: w.encrypt(pw, pw)
+                except Exception: pass
+    buf = io.BytesIO(); w.write(buf)
+    return buf.getvalue()
+
+
 def api_merge(d):
     w = PdfWriter()
     _items = []
@@ -157,34 +200,36 @@ def api_merge(d):
         if not d.get("pdfs"):
             raise ValueError("No llegaron los archivos a unir: elige los PDF de nuevo.")
         _items = [b64d(x) for x in d["pdfs"]]
+    _first = None
     for _k, item in enumerate(_items, 1):
-        r = PdfReader(io.BytesIO(item if isinstance(item, (bytes, bytearray)) else b64d(item)))
-        for p in r.pages: w.add_page(p)
+        r = _reader(d, item if isinstance(item, (bytes, bytearray)) else b64d(item))
+        if _first is None: _first = r
+        w.append(r)
         if d.get("_prog"): d["_prog"](_k * 100 // max(1, len(_items)))
-    buf = io.BytesIO(); w.write(buf)
-    return {"_raw_out": buf.getvalue(), "pages": len(w.pages)}
+    # Unir crea un documento NUEVO: conserva metadatos y marcadores de
+    # los orígenes, sin heredar cifrado (para protegerlo está «Proteger»).
+    return {"_raw_out": _writer_out(w, _first, d, encrypt=False),
+            "pages": len(w.pages)}
 
 def api_extract(d):
-    r = PdfReader(io.BytesIO(P(d)))
+    r = _reader(d)
     idx = parse_pages(d.get("pages", ""), len(r.pages))
     if not idx: raise ValueError("Indica páginas, p. ej. 1-3,5")
     w = PdfWriter()
-    for i in idx: w.add_page(r.pages[i])
-    buf = io.BytesIO(); w.write(buf)
-    return {"_raw_out": buf.getvalue(), "pages": len(w.pages)}
+    w.append(r, pages=idx)
+    return {"_raw_out": _writer_out(w, r, d), "pages": len(w.pages)}
 
 def api_split_each(d):
-    r = PdfReader(io.BytesIO(P(d)))
+    r = _reader(d)
     zbuf = io.BytesIO()
     with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as z:
         for i, p in enumerate(r.pages, 1):
-            w = PdfWriter(); w.add_page(p)
-            b = io.BytesIO(); w.write(b)
-            z.writestr(f"pagina_{i:03d}.pdf", b.getvalue())
+            w = PdfWriter(); w.append(r, pages=[i - 1])
+            z.writestr(f"pagina_{i:03d}.pdf", _writer_out(w, r, d))
     return {"zip": b64e(zbuf.getvalue()), "pages": len(r.pages)}
 
 def api_split(d):
-    r = PdfReader(io.BytesIO(P(d)))
+    r = _reader(d)
     total = len(r.pages)
     parts = []
     if d.get("mode") == "ranges":
@@ -208,9 +253,8 @@ def api_split(d):
     with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as z:
         for _k, (nm, idx) in enumerate(parts, 1):
             w = PdfWriter()
-            for i in idx: w.add_page(r.pages[i])
-            b = io.BytesIO(); w.write(b)
-            z.writestr(nm, b.getvalue())
+            w.append(r, pages=idx)
+            z.writestr(nm, _writer_out(w, r, d))
             if d.get("_prog"): d["_prog"](_k * 100 // max(1, len(parts)))
     return {"zip": b64e(zbuf.getvalue()), "parts": len(parts)}
 
@@ -234,17 +278,21 @@ def _save_keep(doc, d, garbage=3):
     bytes ORIGINALES del pedido, no el documento de trabajo."""
     kw = dict(garbage=garbage, deflate=True)
     pw = (d or {}).get("password") or ""
-    was_enc = False
+    was_enc = False; perms = None
     if pw:
         try:
             _probe = pymupdf.open(stream=P(d), filetype="pdf")
             was_enc = bool(_probe.is_encrypted or _probe.needs_pass)
+            if was_enc and _probe.authenticate(pw) > 0:
+                perms = _probe.permissions
             _probe.close()
         except Exception:
             was_enc = False
     if pw and was_enc:
         kw.update(encryption=pymupdf.PDF_ENCRYPT_AES_256,
                   user_pw=pw, owner_pw=pw)
+        if perms is not None:
+            kw["permissions"] = perms
     return doc.tobytes(**kw)
 
 def api_rotate(d):
@@ -362,8 +410,21 @@ def api_encrypt(d):
     if not (d.get("password") or ""):
         raise ValueError("Escribe la contraseña nueva para proteger el PDF")
     r = PdfReader(io.BytesIO(P(d)))
+    if r.is_encrypted:
+        ok = 0
+        for cand in (d.get("cur_password"), d.get("password")):
+            if cand:
+                try: ok = r.decrypt(cand)
+                except Exception: ok = 0
+                if ok: break
+        if not ok:
+            raise ValueError("El PDF ya tiene otra contraseña: quítasela primero con «Quitar contraseña» y luego pon la nueva.")
     w = PdfWriter()
-    for p in r.pages: w.add_page(p)
+    w.append(r)
+    md = _meta_de(r)
+    if md:
+        try: w.add_metadata(md)
+        except Exception: pass
     w.encrypt(d["password"], algorithm="AES-256")
     buf = io.BytesIO(); w.write(buf)
     return {"pdf": b64e(buf.getvalue()), "pages": len(w.pages)}
@@ -878,8 +939,8 @@ def api_sign(d):
 
 def api_insert_pdf(d):
     """Inserta todas las páginas de otro PDF justo después de la página 'at' (0-based)."""
-    main = PdfReader(io.BytesIO(P(d)))
-    other = PdfReader(io.BytesIO(b64d(d["other"])))
+    main = _reader(d)
+    other = _reader(d, b64d(d["other"]))
     at = int(d.get("at", 0))
     w = PdfWriter()
     if at < 0:
@@ -888,19 +949,17 @@ def api_insert_pdf(d):
         w.add_page(p)
         if i == at:
             for q in other.pages: w.add_page(q)
-    buf = io.BytesIO(); w.write(buf)
-    return {"pdf": b64e(buf.getvalue()), "pages": len(w.pages), "inserted": len(other.pages)}
+    return {"pdf": b64e(_writer_out(w, main, d)), "pages": len(w.pages), "inserted": len(other.pages)}
 
 def api_reorder(d):
     """Reordena las páginas según la lista de índices recibida (arrastrar miniaturas)."""
-    r = PdfReader(io.BytesIO(P(d)))
+    r = _reader(d)
     order = [int(x) for x in d["order"]]
     if sorted(order) != list(range(len(r.pages))):
         raise ValueError("Orden inválido")
     w = PdfWriter()
-    for i in order: w.add_page(r.pages[i])
-    buf = io.BytesIO(); w.write(buf)
-    return {"_raw_out": buf.getvalue(), "pages": len(w.pages)}
+    w.append(r, pages=order)
+    return {"_raw_out": _writer_out(w, r, d), "pages": len(w.pages)}
 
 
 def api_extract_images(d):
