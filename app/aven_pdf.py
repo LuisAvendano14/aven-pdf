@@ -165,23 +165,30 @@ def _meta_de(r):
         return {}
 
 
-def _writer_out(w, r, d, encrypt=True):
-    """Escribe el PdfWriter conservando los metadatos del origen y, si
-    estaba cifrado, su protección: misma clave conocida y los permisos
-    originales. (La clave de propietario original no se puede leer del
-    archivo — va con hash —: se reaplica la clave conocida.)"""
+def _writer_out(w, r, d, encrypt=True, prot_r=None):
+    """Escribe el PdfWriter conservando los metadatos de r y, si el
+    documento de protección (prot_r, por defecto r) estaba cifrado, su
+    protección: misma clave de apertura conocida y permisos originales.
+    Estricto (1.36): si los permisos no se pueden leer o el cifrado
+    falla, el error se muestra — nunca sale una copia degradada en
+    silencio. La clave de propietario original no se puede leer del
+    archivo (va con hash): se conserva si la conocida lo es; si es
+    solo la de apertura, la copia recibe una de propietario nueva y
+    desconocida, para que los permisos sigan mandando (dentro de la
+    app, «Quitar contraseña» con la de apertura la retira)."""
     md = _meta_de(r)
     if md:
         try: w.add_metadata(md)
         except Exception: pass
-    if encrypt and getattr(r, "is_encrypted", False):
+    pr = prot_r if prot_r is not None else r
+    if encrypt and getattr(pr, "is_encrypted", False):
         pw = d.get("password") or ""
-        if pw:
-            try:
-                w.encrypt(pw, pw, permissions_flag=r.user_access_permissions)
-            except Exception:
-                try: w.encrypt(pw, pw)
-                except Exception: pass
+        permissions = pr.user_access_permissions
+        if permissions is None:
+            raise ValueError("No se pudieron conservar los permisos del PDF protegido.")
+        owner_pw = pw if pw and pr.decrypt(pw) == 2 else uuid.uuid4().hex
+        w.encrypt(pw, owner_pw, permissions_flag=permissions,
+                  algorithm="AES-256")
     buf = io.BytesIO(); w.write(buf)
     return buf.getvalue()
 
@@ -200,15 +207,18 @@ def api_merge(d):
         if not d.get("pdfs"):
             raise ValueError("No llegaron los archivos a unir: elige los PDF de nuevo.")
         _items = [b64d(x) for x in d["pdfs"]]
-    _first = None
+    _first = None; _prot = None
     for _k, item in enumerate(_items, 1):
         r = _reader(d, item if isinstance(item, (bytes, bytearray)) else b64d(item))
         if _first is None: _first = r
+        if _prot is None and r.is_encrypted: _prot = r
         w.append(r)
         if d.get("_prog"): d["_prog"](_k * 100 // max(1, len(_items)))
-    # Unir crea un documento NUEVO: conserva metadatos y marcadores de
-    # los orígenes, sin heredar cifrado (para protegerlo está «Proteger»).
-    return {"_raw_out": _writer_out(w, _first, d, encrypt=False),
+    # Unir conserva metadatos y marcadores del primer documento; si
+    # alguno venía protegido y su contraseña es la conocida, el
+    # combinado sale protegido con esa clave y sus permisos: la
+    # protección no se pierde en silencio al combinar (1.36).
+    return {"_raw_out": _writer_out(w, _first, d, prot_r=_prot or _first),
             "pages": len(w.pages)}
 
 def api_extract(d):
@@ -267,32 +277,30 @@ def _open_tol(d):
         raise ValueError("El PDF está protegido con contraseña: escríbela en el campo de Acceso (pestaña Archivo) y vuelve a intentarlo.")
     return doc
 
-def _save_keep(doc, d, garbage=3):
-    """Guarda conservando la protección (regla 1.34): si el documento de
-    origen estaba cifrado y conocemos su contraseña, la salida sale
-    cifrada con la MISMA clave (AES-256). Editar jamás quita la
-    contraseña en silencio; solo api_decrypt («Quitar contraseña») la
-    elimina, y api_encrypt pone la nueva.
-    OJO: tras authenticate(), pymupdf ya no marca is_encrypted en el
-    documento abierto; por eso el cifrado se detecta sondeando los
-    bytes ORIGINALES del pedido, no el documento de trabajo."""
-    kw = dict(garbage=garbage, deflate=True)
-    pw = (d or {}).get("password") or ""
-    was_enc = False; perms = None
-    if pw:
-        try:
-            _probe = pymupdf.open(stream=P(d), filetype="pdf")
-            was_enc = bool(_probe.is_encrypted or _probe.needs_pass)
-            if was_enc and _probe.authenticate(pw) > 0:
-                perms = _probe.permissions
-            _probe.close()
-        except Exception:
-            was_enc = False
-    if pw and was_enc:
-        kw.update(encryption=pymupdf.PDF_ENCRYPT_AES_256,
-                  user_pw=pw, owner_pw=pw)
-        if perms is not None:
-            kw["permissions"] = perms
+def _save_keep(doc, d, garbage=3, new_document=False):
+    """Guarda conservando la protección: en el mismo documento,
+    PDF_ENCRYPT_KEEP conserva el cifrado original EXACTO (clave de
+    propietario y permisos incluidos). Editar jamás quita la
+    contraseña en silencio; solo api_decrypt («Quitar contraseña»)
+    la elimina, y api_encrypt pone la nueva."""
+    kw = dict(garbage=garbage, deflate=True,
+              encryption=pymupdf.PDF_ENCRYPT_KEEP)
+    if new_document:
+        # El documento es una reconstrucción (OCR, aspecto escaneado,
+        # enderezar): no hay cifrado que «mantener», se reaplica.
+        r = _reader(d)
+        if r.is_encrypted:
+            pw = d.get("password") or ""
+            permissions = r.user_access_permissions
+            if permissions is None:
+                raise ValueError("No se pudieron conservar los permisos del PDF protegido.")
+            owner_pw = pw if pw and r.decrypt(pw) == 2 else uuid.uuid4().hex
+            # MuPDF usa un entero firmado de 32 bits para los permisos.
+            mask = int(permissions) & 0xFFFFFFFF
+            if mask >= 0x80000000:
+                mask -= 0x100000000
+            kw.update(encryption=pymupdf.PDF_ENCRYPT_AES_256,
+                      user_pw=pw, owner_pw=owner_pw, permissions=mask)
     return doc.tobytes(**kw)
 
 def api_rotate(d):
@@ -661,7 +669,7 @@ def api_ocr_pdf(d):
             np_.insert_text((x0, y0 + h * 0.85), text, fontsize=max(5, h * 0.8),
                            fontname="helv", render_mode=3)
         if d.get("_prog"): d["_prog"]((_pi + 1) * 100 // doc.page_count)
-    return {"pdf": b64e(_save_keep(out, d)), "pages": out.page_count}
+    return {"pdf": b64e(_save_keep(out, d, new_document=True)), "pages": out.page_count}
 
 def api_replace_text(d):
     old = d.get("old") or ""; new = d.get("new")
@@ -942,14 +950,16 @@ def api_insert_pdf(d):
     main = _reader(d)
     other = _reader(d, b64d(d["other"]))
     at = int(d.get("at", 0))
+    if not -1 <= at < len(main.pages):
+        raise ValueError("Indica una página válida para insertar el PDF.")
     w = PdfWriter()
-    if at < 0:
-        for q in other.pages: w.add_page(q)
-    for i, p in enumerate(main.pages):
-        w.add_page(p)
-        if i == at:
-            for q in other.pages: w.add_page(q)
-    return {"pdf": b64e(_writer_out(w, main, d)), "pages": len(w.pages), "inserted": len(other.pages)}
+    w.append(main)
+    w.merge(at + 1, other)
+    # Las páginas insertadas quedan bajo la protección del documento
+    # destino; si el destino no tenía y el origen sí (y su contraseña
+    # es la conocida), el resultado sale protegido con ella (1.36).
+    _prot = main if main.is_encrypted else (other if other.is_encrypted else main)
+    return {"pdf": b64e(_writer_out(w, main, d, prot_r=_prot)), "pages": len(w.pages), "inserted": len(other.pages)}
 
 def api_reorder(d):
     """Reordena las páginas según la lista de índices recibida (arrastrar miniaturas)."""
@@ -1280,7 +1290,7 @@ def api_to_scanned(d):
         npg = out.new_page(width=page.rect.width * fx, height=page.rect.height * fy)
         npg.insert_image(npg.rect, stream=buf.getvalue())
         if d.get("_prog"): d["_prog"]((_pi + 1) * 100 // max(1, doc.page_count))
-    return {"pdf": b64e(_save_keep(out, d)), "pages": out.page_count}
+    return {"pdf": b64e(_save_keep(out, d, new_document=True)), "pages": out.page_count}
 
 
 def api_scan_preview(d):
@@ -1351,7 +1361,7 @@ def api_deskew(d):
         buf = io.BytesIO(); img.save(buf, "JPEG", quality=80)
         npg = out.new_page(width=page.rect.width, height=page.rect.height)
         npg.insert_image(npg.rect, stream=buf.getvalue())
-    return {"pdf": b64e(_save_keep(out, d)), "fixed": fixed, "pages": out.page_count}
+    return {"pdf": b64e(_save_keep(out, d, new_document=True)), "fixed": fixed, "pages": out.page_count}
 
 # ===== Trabajos largos con progreso (1.8) =====
 # Las operaciones que pueden tardar (comprimir, OCR, enderezar...) corren en
